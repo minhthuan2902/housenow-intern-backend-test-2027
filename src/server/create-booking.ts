@@ -11,6 +11,12 @@ interface CreateBookingBody {
   idempotencyKey?: unknown;
 }
 
+interface ValidatedCreateBookingBody {
+  userId: number;
+  slotId: number;
+  idempotencyKey: string;
+}
+
 type Booking = Selectable<BookingTable>;
 
 function serializeBooking(row: Booking) {
@@ -30,19 +36,38 @@ async function readBody(request: Request): Promise<CreateBookingBody | null> {
   }
 }
 
+function validateCreateBookingBody(
+  body: CreateBookingBody | null,
+): ValidatedCreateBookingBody | null {
+  const { userId, slotId, idempotencyKey } = body ?? {};
+
+  if (
+    typeof userId !== "number" ||
+    !Number.isInteger(userId) ||
+    userId <= 0 ||
+    typeof slotId !== "number" ||
+    !Number.isInteger(slotId) ||
+    slotId <= 0 ||
+    typeof idempotencyKey !== "string" ||
+    idempotencyKey.trim().length === 0
+  ) {
+    return null;
+  }
+
+  return {
+    userId,
+    slotId,
+    idempotencyKey: idempotencyKey.trim(),
+  };
+}
+
 export async function handleCreateBookingRequest(
   request: Request,
   db: AppDatabase,
 ): Promise<Response> {
-  const body = await readBody(request);
-  const { userId, slotId, idempotencyKey } = body ?? {};
+  const body = validateCreateBookingBody(await readBody(request));
 
-  if (
-    !Number.isInteger(userId) ||
-    !Number.isInteger(slotId) ||
-    typeof idempotencyKey !== "string" ||
-    idempotencyKey.trim().length === 0
-  ) {
+  if (!body) {
     return jsonError(
       400,
       "VALIDATION_ERROR",
@@ -50,51 +75,92 @@ export async function handleCreateBookingRequest(
     );
   }
 
-  const user = await db
-    .selectFrom("users")
-    .select("id")
-    .where("id", "=", userId as number)
-    .executeTakeFirst();
-
-  if (!user) {
-    return jsonError(404, "USER_NOT_FOUND", "User was not found");
-  }
-
-  const slot = await db
-    .selectFrom("slots")
-    .select(["id", "remaining"])
-    .where("id", "=", slotId as number)
-    .executeTakeFirst();
-
-  if (!slot) {
-    return jsonError(404, "SLOT_NOT_FOUND", "Slot was not found");
-  }
-
-  if (slot.remaining <= 0) {
-    return jsonError(409, "SLOT_FULL", "Slot is fully booked");
-  }
+  const { userId, slotId, idempotencyKey } = body;
 
   try {
-    const booking = await db
-      .insertInto("bookings")
-      .values({
-        user_id: userId as number,
-        slot_id: slotId as number,
-        idempotency_key: idempotencyKey,
-      })
-      .returningAll()
-      .executeTakeFirstOrThrow();
+    const result = await db.transaction().execute(async (trx) => {
+      const existingBooking = await trx
+        .selectFrom("bookings")
+        .selectAll()
+        .where("idempotency_key", "=", idempotencyKey)
+        .executeTakeFirst();
 
-    await db
-      .updateTable("slots")
-      .set(({ eb }) => ({
-        remaining: eb("remaining", "-", 1),
-      }))
-      .where("id", "=", slotId as number)
-      .execute();
+      if (existingBooking) {
+        return {
+          response: Response.json(serializeBooking(existingBooking), {
+            status: 200,
+          }),
+        };
+      }
 
-    return Response.json(serializeBooking(booking), { status: 201 });
-  } catch {
+      const user = await trx
+        .selectFrom("users")
+        .select("id")
+        .where("id", "=", userId)
+        .executeTakeFirst();
+
+      if (!user) {
+        return {
+          response: jsonError(404, "USER_NOT_FOUND", "User was not found"),
+        };
+      }
+
+      const slot = await trx
+        .selectFrom("slots")
+        .select(["id", "remaining"])
+        .where("id", "=", slotId)
+        .executeTakeFirst();
+
+      if (!slot) {
+        return {
+          response: jsonError(404, "SLOT_NOT_FOUND", "Slot was not found"),
+        };
+      }
+
+      const updateResult = await trx
+        .updateTable("slots")
+        .set(({ eb }) => ({
+          remaining: eb("remaining", "-", 1),
+        }))
+        .where("id", "=", slotId)
+        .where("remaining", ">", 0)
+        .executeTakeFirst();
+
+      if (!updateResult || Number(updateResult.numUpdatedRows ?? 0) === 0) {
+        return {
+          response: jsonError(409, "SLOT_FULL", "Slot is fully booked"),
+        };
+      }
+
+      const booking = await trx
+        .insertInto("bookings")
+        .values({
+          user_id: userId,
+          slot_id: slotId,
+          idempotency_key: idempotencyKey,
+        })
+        .returningAll()
+        .executeTakeFirstOrThrow();
+
+      return {
+        response: Response.json(serializeBooking(booking), { status: 201 }),
+      };
+    });
+
+    return result.response;
+  } catch (error) {
+    if (error instanceof Error && /unique|constraint/i.test(error.message)) {
+      const existingBooking = await db
+        .selectFrom("bookings")
+        .selectAll()
+        .where("idempotency_key", "=", idempotencyKey)
+        .executeTakeFirst();
+
+      if (existingBooking) {
+        return Response.json(serializeBooking(existingBooking), { status: 200 });
+      }
+    }
+
     return jsonError(500, "INTERNAL_ERROR", "Unexpected booking error");
   }
 }
